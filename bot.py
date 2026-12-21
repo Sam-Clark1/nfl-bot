@@ -42,72 +42,46 @@ def is_active_day(days) -> bool:
     today = DAY_ABBREVIATIONS[now_est().weekday()]
     return today in days
 
-BASE36_DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz"
-
-def to_base36(n: int) -> str:
-    if n == 0:
-        return "0"
-    result = ""
-    while n > 0:
-        n, rem = divmod(n, 36)
-        result = BASE36_DIGITS[rem] + result
-    return result
-
-def syndication_token(tweet_id: str) -> str:
-    value = (int(tweet_id) / 1e15) * math.pi
-    integer_part = int(value)
-    fractional_part = value - integer_part
-
-    frac_digits = ""
-    frac = fractional_part
-    for _ in range(30):
-        frac *= 36
-        digit = int(frac)
-        frac_digits += BASE36_DIGITS[digit]
-        frac -= digit
-        if frac <= 0:
-            break
-
-    return (to_base36(integer_part) + frac_digits).rstrip("0")
-
-async def get_direct_video_info(post_id: str) -> dict | None:
-    token = syndication_token(post_id)
-    url = "https://cdn.syndication.twimg.com/tweet-result"
-    params = {"id": post_id, "token": token}
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, params=params) as resp:
-                if resp.status != 200:
-                    return None
-                data = await resp.json(content_type=None)
-
-        best_variant = None
-        media_width = None
-        media_height = None
-        thumbnail_url = None
-        for media in data.get("mediaDetails", []):
-            for variant in media.get("video_info", {}).get("variants", []):
-                if variant.get("content_type") != "video/mp4":
-                    continue
-                if best_variant is None or variant.get("bitrate", 0) > best_variant.get("bitrate", 0):
-                    best_variant = variant
-                    original_info = media.get("original_info", {})
-                    media_width = original_info.get("width")
-                    media_height = original_info.get("height")
-                    thumbnail_url = media.get("media_url_https")
-
-        if not best_variant:
-            return None
-
-        return {
-            "url": best_variant["url"],
-            "width": media_width,
-            "height": media_height,
-            "thumbnail_url": thumbnail_url,
-        }
-    except Exception as e:
-        print(f"Failed to fetch direct video info for {post_id}: {e}")
-        return None
+VIDEO_API_URLS = [
+    "https://api.fxtwitter.com/{username}/status/{post_id}",
+    "https://api.vxtwitter.com/{username}/status/{post_id}",
+]
+ 
+def extract_mp4_url(data: dict) -> str | None:
+    candidates = []
+    videos = ((data.get("tweet") or {}).get("media") or {}).get("videos") or []
+    candidates += [v.get("url") for v in videos]
+    candidates += [
+        m.get("url")
+        for m in data.get("media_extended") or []
+        if m.get("type") in ("video", "gif")
+    ]
+    candidates += data.get("mediaURLs") or []
+    for url in candidates:
+        if url and "video.twimg.com" in url and ".mp4" in url:
+            return url
+    return None
+ 
+async def get_direct_video_url(username: str, post_id: str) -> str | None:
+    timeout = aiohttp.ClientTimeout(total=10)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        for template in VIDEO_API_URLS:
+            url = template.format(username=username, post_id=post_id)
+            try:
+                async with session.get(url, headers={"User-Agent": "Mozilla/5.0"}) as resp:
+                    if resp.status != 200:
+                        print(f"{url} returned status {resp.status}")
+                        continue
+                    data = await resp.json(content_type=None)
+                video_url = extract_mp4_url(data)
+            except Exception as e:
+                print(f"Failed to fetch video url from {url}: {e}")
+                continue
+ 
+            if video_url:
+                return video_url
+            print(f"No mp4 url found in response from {url}; response keys: {list(data.keys())}")
+    return None
 
 intents = discord.Intents.default()
 intents.members = True
@@ -118,7 +92,7 @@ bot = discord.Client(intents=intents)
 @bot.event
 async def on_ready():
     print(f'Bot is online as {bot.user}')
-    await seed_seen_posts()
+    # await seed_seen_posts()
     poll_news.start()
 
 async def seed_seen_posts():
@@ -173,8 +147,7 @@ async def poll_news():
         for post in posts:
             content = f"• {post['text']}"
             if post.get('video_url'):
-                video_info = await get_direct_video_info(post['id'])
-                direct_url = video_info['url'] if video_info else post['video_url']
+                direct_url = await get_direct_video_url(post['username'], post['id'])
                 content += f"\n[▻]({direct_url})"
 
             files = await download_images(post.get('images', []))
