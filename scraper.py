@@ -139,6 +139,7 @@ def get_new_posts(rss_url: str, seen_file: str, account_name: str, seed=False) -
 
                     new_posts.append({
                         "id": post_id,
+                        "username": username,
                         "account": account_name,
                         "text": post["text"],
                         "images": post["images"],
